@@ -198,6 +198,7 @@ fn notify(method: &str, params: serde_json::Value) -> Message {
 
 #[derive(Deserialize)]
 struct Capabilities {
+    max_extension_message_bytes: Option<usize>,
     #[serde(default)]
     sticky: Vec<String>,
 }
@@ -412,6 +413,7 @@ const DIAL_FALLBACK: Duration = Duration::from_secs(5);
 /// Tungstenite's 64 MiB default would hand the peer this process's entire
 /// memory budget.
 // A 1 MiB UTF-8 config can expand to six JSON bytes per input byte.
+const LEGACY_MESSAGE: usize = 64 * 1024;
 const MAX_MESSAGE: usize = 6 * 1024 * 1024 + 16 * 1024;
 
 /// How long the agent waits for any frame from the hub before giving up.
@@ -493,6 +495,7 @@ async fn session(
     let mut commands = commands::CommandQueue::new(command_slots, manager.clone(), result_tx.clone());
     let mut ping_tasks: Vec<(PingTask, tokio::task::JoinHandle<()>)> = Vec::new();
     let mut sticky = Sticky::default();
+    let mut extension_limit = LEGACY_MESSAGE;
     // The baseline is taken a second before the first report, which then
     // measures CPU and network over that second rather than over nothing --
     // all a freshly started process has -- or over the outage since the
@@ -506,7 +509,7 @@ async fn session(
     let mut baseline = true;
     let mut traffic = proxy_traffic::Worker::new(manager.api_port());
     let mut traffic_error_reported = false;
-    let mut components = components::Worker::new();
+    let mut components = components::Worker::new(manager.clone());
     let mut recheck = tokio::time::interval_at(Instant::now() + FACTS_RECHECK, FACTS_RECHECK);
     recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut refreshing = false;
@@ -542,8 +545,16 @@ async fn session(
             Some(reading) = traffic.recv() => {
                 match reading {
                     Ok(snapshot) => {
+                        let frame = notify("proxy.traffic", serde_json::to_value(&snapshot)?);
+                        if frame.len() > extension_limit || !snapshot.valid() {
+                            if !traffic_error_reported {
+                                eprintln!("sing-box traffic snapshot exceeds protocol limits");
+                                traffic_error_reported = true;
+                            }
+                            continue;
+                        }
                         traffic_error_reported = false;
-                        if let Err(e) = send(&mut ws, notify("proxy.traffic", serde_json::to_value(snapshot)?), remaining(last_frame)).await { break Err(e); }
+                        if let Err(e) = send(&mut ws, frame, remaining(last_frame)).await { break Err(e); }
                     }
                     Err(e) if !traffic_error_reported => {
                         eprintln!("sing-box traffic stats unavailable: {e:#}");
@@ -586,7 +597,7 @@ async fn session(
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
                             if value.get("type").and_then(serde_json::Value::as_str) == Some("command") {
-                                if let Err(response) = commands.submit(value) {
+                                if let Err(response) = commands.submit(value, extension_limit) {
                                     if let Err(e) = send(&mut ws, Message::Text(response.to_string().into()), remaining(last_frame)).await {
                                         break Err(e);
                                     }
@@ -602,6 +613,7 @@ async fn session(
                             } else if rpc.method == "capabilities" {
                                 if let Ok(caps) = serde_json::from_value::<Capabilities>(rpc.params) {
                                     sticky = Sticky::new(caps.sticky);
+                                    extension_limit = caps.max_extension_message_bytes.unwrap_or(LEGACY_MESSAGE).clamp(LEGACY_MESSAGE, MAX_MESSAGE);
                                 }
                             }
                         }
@@ -623,27 +635,37 @@ async fn session(
     result
 }
 
-async fn command_result(manager: &Manager, command: &serde_json::Value) -> serde_json::Value {
-    let id = command.get("id").cloned().unwrap_or(serde_json::Value::Null);
-    let action = command.get("action").and_then(serde_json::Value::as_str).unwrap_or("");
-    let params = command.get("params").unwrap_or(&serde_json::Value::Null);
+async fn command_result(manager: &Manager, command: &commands::Request) -> serde_json::Value {
+    let id = serde_json::json!(&command.id);
+    let action = command.action.as_str();
+    let params = &command.params;
     let outcome = manager.execute(action, params).await;
     match outcome {
         Ok(result) => serde_json::json!({"type":"command_result", "id":id, "ok":true, "result":result}),
         Err(message) => {
-            let code = if matches!(
-                action,
+            let code = match action {
+                "" => "INVALID_PARAMS",
+                "singbox.config.check" | "singbox.config.apply"
+                    if !params.get("content").is_some_and(serde_json::Value::is_string) =>
+                {
+                    "INVALID_PARAMS"
+                }
                 "singbox.status"
-                    | "singbox.config.get"
-                    | "singbox.config.check"
-                    | "singbox.config.apply"
-                    | "singbox.restart"
-            ) {
-                "SINGBOX_ERROR"
-            } else {
-                "UNKNOWN_ACTION"
+                | "singbox.config.get"
+                | "singbox.config.check"
+                | "singbox.config.apply"
+                | "singbox.restart" => {
+                    if message == crate::singbox::COMMAND_EXPIRED {
+                        "COMMAND_EXPIRED"
+                    } else if message.contains("; rollback: failed:") {
+                        "ROLLBACK_FAILED"
+                    } else {
+                        "SINGBOX_ERROR"
+                    }
+                }
+                _ => "UNKNOWN_ACTION",
             };
-            serde_json::json!({"type":"command_result", "id":id, "ok":false, "error":{"code":code, "message":message}})
+            commands::error(&id, code, &message)
         }
     }
 }
@@ -724,9 +746,11 @@ async fn glimpse(url: String, token: String, host: String, port: u16, v6: bool) 
 async fn command_keeps_id_and_reports_unknown_action() {
     let result = command_result(
         &Manager::default(),
-        &serde_json::json!({
-            "type": "command", "id": "request-123", "action": "singbox.unknown", "params": {}
-        }),
+        &commands::Request {
+            id: "request-123".into(),
+            action: "singbox.unknown".into(),
+            params: serde_json::Value::Null,
+        },
     )
     .await;
     assert_eq!(result["id"], "request-123");

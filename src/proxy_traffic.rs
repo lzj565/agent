@@ -94,6 +94,15 @@ pub struct Snapshot {
     inbounds: HashMap<String, Counters>,
 }
 
+impl Snapshot {
+    pub fn valid(&self) -> bool {
+        self.users.len() <= 4096
+            && self.inbounds.len() <= 256
+            && self.users.keys().all(|key| !key.is_empty() && key.len() <= 128)
+            && self.inbounds.keys().all(|key| key.len() <= 128)
+    }
+}
+
 #[derive(Clone)]
 pub struct Collector {
     channel: Channel,
@@ -156,6 +165,20 @@ mod tests {
     fn collector_uses_the_configured_local_api_port() {
         assert_eq!(endpoint_uri(9002), "http://127.0.0.1:9002");
         assert_eq!(endpoint_uri(9005), "http://127.0.0.1:9005");
+    }
+
+    #[test]
+    fn snapshot_limits_use_utf8_bytes_and_preserve_complete_sets() {
+        let mut reading = Snapshot { users: HashMap::new(), inbounds: HashMap::new() };
+        for index in 0..4096 {
+            reading.users.insert(format!("user-{index}"), Counters::default());
+        }
+        assert!(reading.valid());
+        reading.users.insert("overflow".into(), Counters::default());
+        assert!(!reading.valid());
+        reading.users.clear();
+        reading.users.insert("中".repeat(43), Counters::default());
+        assert!(!reading.valid());
     }
 
     #[tokio::test]

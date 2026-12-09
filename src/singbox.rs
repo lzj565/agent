@@ -9,6 +9,11 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
+pub const COMMAND_EXPIRED: &str = "command expired before execution";
+
+const UNSUPPORTED_INIT: &str =
+    "UNSUPPORTED_INIT_SYSTEM: unsupported init system: only systemd and OpenRC are supported";
+
 const MAX_CONFIG: usize = 1024 * 1024;
 const MAX_OUTPUT: usize = 4096;
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
@@ -20,6 +25,7 @@ pub struct Manager {
     api_port: u16,
     service: ServiceManager,
     write_lock: Arc<Mutex<()>>,
+    deadline: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,10 +63,7 @@ impl ServiceManager {
             InitSystem::Systemd => ["restart", "sb.service"],
             InitSystem::OpenRc => ["sb", "restart"],
             InitSystem::Unsupported => {
-                return Err(
-                    "UNSUPPORTED_INIT_SYSTEM: unsupported init system: only systemd and OpenRC are supported"
-                        .into(),
-                );
+                return Err(UNSUPPORTED_INIT.into());
             }
         };
         let output =
@@ -83,16 +86,18 @@ impl ServiceManager {
             InitSystem::Systemd => ["is-active", "--quiet", "sb.service"],
             InitSystem::OpenRc => ["sb", "status", ""],
             InitSystem::Unsupported => {
-                return Err(
-                    "UNSUPPORTED_INIT_SYSTEM: unsupported init system: only systemd and OpenRC are supported"
-                        .into(),
-                );
+                return Err(UNSUPPORTED_INIT.into());
             }
         };
         let args: &[&str] = if self.init == InitSystem::OpenRc { &args[..2] } else { &args };
         run_command(&self.program, args)
             .await
-            .map(|o| o.status.success())
+            .and_then(|output| match output.status.code() {
+                Some(0) => Ok(true),
+                Some(3 | 4) => Ok(false),
+                Some(1) if self.init == InitSystem::OpenRc => Ok(false),
+                _ => Err("service status could not be determined".into()),
+            })
             .map_err(|e| format!("SINGBOX_STATUS_FAILED: {e}"))
     }
 }
@@ -166,10 +171,33 @@ impl Manager {
             api_port,
             service,
             write_lock: Arc::new(Mutex::new(())),
+            deadline: None,
+        }
+    }
+
+    pub fn with_deadline(mut self, deadline: tokio::time::Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    fn ensure_current(&self) -> Result<(), String> {
+        if self.deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Err(COMMAND_EXPIRED.into());
+        }
+        Ok(())
+    }
+
+    async fn lock_for_write(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        match self.deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, self.write_lock.lock())
+                .await
+                .map_err(|_| COMMAND_EXPIRED.into()),
+            None => Ok(self.write_lock.lock().await),
         }
     }
 
     pub async fn execute(&self, action: &str, params: &Value) -> Result<Value, String> {
+        self.ensure_current()?;
         match action {
             "singbox.status" => self.status().await,
             "singbox.config.get" => self.read_config().await.map(|content| json!({"content": content})),
@@ -192,30 +220,81 @@ impl Manager {
     }
 
     async fn status(&self) -> Result<Value, String> {
-        let installed = fs::metadata(&self.binary)
-            .await
-            .map(|m| {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    m.is_file() && m.permissions().mode() & 0o111 != 0
-                }
-                #[cfg(not(unix))]
-                {
-                    m.is_file()
-                }
-            })
-            .unwrap_or(false);
-        let version = if installed {
-            self.output(&self.binary, &["version"])
-                .await
-                .ok()
-                .map(|o| limited(&o.stdout).lines().next().unwrap_or("").to_owned())
-                .unwrap_or_default()
-        } else {
-            String::new()
+        if self.service.init == InitSystem::Unsupported {
+            return Err(UNSUPPORTED_INIT.into());
+        }
+        Ok(self.observation().await)
+    }
+
+    pub async fn observation(&self) -> Value {
+        use std::os::unix::fs::PermissionsExt;
+
+        let installed = match fs::metadata(&self.binary).await {
+            Ok(metadata) => metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return json!({"error": "cannot inspect component binary"}),
         };
-        Ok(json!({"installed": installed, "running": self.service.is_running().await?, "version": version}))
+        let mut observation = json!({"installed": installed});
+        let mut errors = Vec::new();
+        match self.service_owned().await {
+            Ok(owned) => observation["managed"] = json!(installed && owned),
+            Err(error) => errors.push(error),
+        }
+        if installed {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                self.output(&self.binary, &["version"]),
+            )
+            .await
+            {
+                Ok(Ok(output)) if output.status.success() => {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    let version = text.lines().next().unwrap_or_default();
+                    let mut length = version.len().min(256);
+                    while !version.is_char_boundary(length) {
+                        length -= 1;
+                    }
+                    if length == 0 {
+                        errors.push("component version check returned no version");
+                    } else {
+                        observation["version"] = json!(&version[..length]);
+                    }
+                }
+                _ => errors.push("component version check failed"),
+            }
+        } else {
+            observation["version"] = json!("");
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(3), self.service.is_running()).await {
+            Ok(Ok(running)) => observation["running"] = json!(running),
+            _ => errors.push("component service check failed"),
+        }
+        if !errors.is_empty() {
+            observation["error"] = json!(errors.join("; "));
+        }
+        observation
+    }
+
+    async fn service_owned(&self) -> Result<bool, &'static str> {
+        let (file, directive) = match self.service.init {
+            InitSystem::Systemd => {
+                ("/etc/systemd/system/sb.service", format!("ExecStart={} run ", self.binary.display()))
+            }
+            InitSystem::OpenRc => ("/etc/init.d/sb", format!("command=\"{}\"", self.binary.display())),
+            InitSystem::Unsupported => return Err("unsupported init system"),
+        };
+        match fs::symlink_metadata(file).await {
+            Ok(metadata) if !metadata.is_file() => return Ok(false),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err("cannot inspect component service definition"),
+        }
+        let contents =
+            fs::read_to_string(file).await.map_err(|_| "cannot read component service definition")?;
+        Ok(contents.lines().any(|line| match self.service.init {
+            InitSystem::Systemd => line.trim_start().starts_with(&directive),
+            _ => line.trim() == directive,
+        }))
     }
 
     async fn read_config(&self) -> Result<String, String> {
@@ -244,7 +323,8 @@ impl Manager {
 
     async fn apply_config(&self, content: &str) -> Result<(), String> {
         size(content)?;
-        let _guard = self.write_lock.lock().await;
+        let _guard = self.lock_for_write().await?;
+        self.ensure_current()?;
         let content = crate::api_config::set_config_port(content, self.api_port)?;
         size(&content)?;
         let temp = self.write_temp(&content).await?;
@@ -262,6 +342,10 @@ impl Manager {
         if let Err(e) = fs::copy(&self.config, &backup).await {
             let _ = fs::remove_file(&backup).await;
             return Err(format!("backup config: {e}"));
+        }
+        if let Err(error) = self.ensure_current() {
+            let _ = fs::remove_file(&backup).await;
+            return Err(error);
         }
         // The candidate was created beside the target, so rename is atomic.
         if let Err(e) = fs::rename(temp, &self.config).await {
@@ -322,7 +406,8 @@ impl Manager {
     }
 
     async fn restart(&self) -> Result<(), String> {
-        let _guard = self.write_lock.lock().await;
+        let _guard = self.lock_for_write().await?;
+        self.ensure_current()?;
         self.restart_service().await
     }
 
@@ -410,7 +495,7 @@ mod tests {
             std::fs::create_dir(&dir).unwrap();
             let binary = dir.join("sing-box");
             let (service, script) = match init {
-                InitSystem::Systemd => (dir.join("systemctl"), format!("#!/bin/sh\necho \"$*\" >> '{0}/service.log'\ncase \"$1\" in restart) if test -e '{0}/fail-once'; then rm '{0}/fail-once'; exit 1; fi; test ! -e '{0}/fail';; is-active) test ! -e '{0}/inactive';; esac\n", dir.display())),
+                InitSystem::Systemd => (dir.join("systemctl"), format!("#!/bin/sh\necho \"$*\" >> '{0}/service.log'\ncase \"$1\" in restart) if test -e '{0}/fail-once'; then rm '{0}/fail-once'; exit 1; fi; test ! -e '{0}/fail';; is-active) if test -e '{0}/inactive'; then exit 3; fi;; esac\n", dir.display())),
                 InitSystem::OpenRc => (dir.join("rc-service"), format!("#!/bin/sh\necho \"$*\" >> '{0}/service.log'\ncase \"$2\" in restart) if test -e '{0}/fail-once'; then rm '{0}/fail-once'; exit 1; fi; test ! -e '{0}/fail';; status) test ! -e '{0}/inactive';; esac\n", dir.display())),
                 InitSystem::Unsupported => unreachable!(),
             };
@@ -495,12 +580,18 @@ mod tests {
             let (tx, rx) = mpsc::channel(1);
             let mut queue = CommandQueue::new(slots.clone(), f.manager.clone(), tx);
             queue
-                .submit(json!({"id": 1, "action": "singbox.config.apply",
-                "params": {"content": Fixture::candidate("started")}}))
+                .submit(
+                    json!({"id": "1", "action": "singbox.config.apply",
+                "params": {"content": Fixture::candidate("started")}}),
+                    65536,
+                )
                 .unwrap();
             queue
-                .submit(json!({"id": 2, "action": "singbox.config.apply",
-                "params": {"content": Fixture::candidate("must-not-run")}}))
+                .submit(
+                    json!({"id": "2", "action": "singbox.config.apply",
+                "params": {"content": Fixture::candidate("must-not-run")}}),
+                    65536,
+                )
                 .unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while !f.dir.join("checking").exists() {
@@ -548,6 +639,59 @@ mod tests {
             let name = name.to_string_lossy();
             name.contains(".tmp.") || name.contains(".bak.")
         }));
+    }
+
+    #[tokio::test]
+    async fn config_reply_respects_negotiated_message_size_without_losing_the_session() {
+        use crate::commands::CommandQueue;
+        use tokio::sync::{mpsc, Semaphore};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let fixture = Fixture::new();
+        let content = "\u{0001}".repeat(MAX_CONFIG);
+        std::fs::write(&fixture.manager.config, &content).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut queue = CommandQueue::new(Arc::new(Semaphore::new(1)), fixture.manager.clone(), tx);
+        for (id, limit) in [("legacy", 64 * 1024), ("negotiated", 6 * MAX_CONFIG + 16 * 1024)] {
+            queue.submit(json!({"id": id, "action": "singbox.config.get"}), limit).unwrap();
+            if queue.has_pending() {
+                queue.start_next().await;
+            }
+            let Message::Text(text) = rx.recv().await.unwrap() else { panic!("expected command result") };
+            let response: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(response["id"], id);
+            assert!(text.len() <= limit);
+            if id == "legacy" {
+                assert_eq!(response["error"]["code"], "RESPONSE_TOO_LARGE");
+            } else {
+                assert_eq!(response["result"]["content"], content);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_write_lock_wait_never_applies_config() {
+        let fixture = Fixture::new();
+        let _guard = fixture.manager.write_lock.lock().await;
+        let manager = fixture
+            .manager
+            .clone()
+            .with_deadline(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+        let error = manager.apply_config(&Fixture::candidate("expired")).await.unwrap_err();
+        assert_eq!(error, COMMAND_EXPIRED);
+        assert_eq!(fixture.config(), "old");
+        assert!(!fixture.dir.join("service.log").exists());
+    }
+
+    #[tokio::test]
+    async fn failed_version_probe_omits_version_but_keeps_service_status() {
+        let fixture = Fixture::new();
+        std::fs::write(&fixture.manager.binary, "#!/bin/sh\nexit 1\n").unwrap();
+        let observation = fixture.manager.observation().await;
+        assert_eq!(observation["installed"], true);
+        assert_eq!(observation["running"], true);
+        assert!(observation.get("version").is_none());
+        assert_eq!(observation["error"], "component version check failed");
     }
 
     #[tokio::test]
